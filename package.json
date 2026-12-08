@@ -8,7 +8,7 @@
     "type": "git",
     "url": "https://github.com/McCzarny/flexible-log-analyzer"
   },
-  "version": "0.3.11",
+  "version": "0.3.12",
   "engines": {
     "vscode": "^1.105.1"
   },
@@ -196,16 +196,19 @@
     "@types/vscode": "^1.105.1",
     "@typescript-eslint/eslint-plugin": "^8.58.0",
     "@typescript-eslint/parser": "^8.55.0",
-    "@vscode/test-cli": "^0.0.11",
+    "@vscode/test-cli": "^0.0.12",
     "@vscode/test-electron": "^2.5.2",
-    "cpx2": "^9.0.0",
+    "cpx2": "^9.1.1",
     "eslint": "^10.2.0",
     "eslint-config-prettier": "^10.1.8",
-    "js-yaml": "^4.1.1",
+    "js-yaml": "^4.3.1",
     "prettier": "^3.8.1",
     "ts-loader": "^9.5.7",
     "typescript": "^6.0.2",
     "webpack": "^5.108.3",
     "webpack-cli": "^7.0.2"
+  },
+  "overrides": {
+    "serialize-javascript": "7.1.5"
   }
 }
