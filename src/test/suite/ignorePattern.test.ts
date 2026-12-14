@@ -616,8 +616,8 @@ suite("Ignore Pattern Tests", () => {
 
       assert.strictEqual(
         allMatches.length,
-        4,
-        "Should find 4 matches (ignoring 2 flaky errors)",
+        6,
+        "Should find 6 occurrences (ignoring 2 flaky lines)",
       );
 
       // Verify the ignored lines

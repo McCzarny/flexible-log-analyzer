@@ -101,13 +101,21 @@ export class PatternMatcher {
       if (matcher.multiline) {
         flags += "m";
       }
+      flags += "g";
 
       const regex = new RegExp(matcher.pattern, flags);
 
       let ignoreRegex: RegExp | undefined;
       if (matcher.ignorePattern) {
         try {
-          ignoreRegex = new RegExp(matcher.ignorePattern, flags);
+          let ignoreFlags = "";
+          if (matcher.ignoreCase) {
+            ignoreFlags += "i";
+          }
+          if (matcher.multiline) {
+            ignoreFlags += "m";
+          }
+          ignoreRegex = new RegExp(matcher.ignorePattern, ignoreFlags);
         } catch (error) {
           this.outputChannel.appendLine(
             `Failed to compile ignore pattern for matcher "${matcher.name}": ${error}`,
@@ -138,15 +146,17 @@ export class PatternMatcher {
     const results: MatchResult[] = [];
 
     for (const compiledMatcher of this.compiledMatchers) {
-      const match = compiledMatcher.regex.exec(line);
-      if (match) {
+      compiledMatcher.regex.lastIndex = 0;
+      let match: RegExpExecArray | null;
+
+      while ((match = compiledMatcher.regex.exec(line)) !== null) {
         // Check if line should be ignored
         if (
           compiledMatcher.ignoreRegex &&
           compiledMatcher.ignoreRegex.test(line)
         ) {
           // Skip this match as it matches the ignore pattern
-          continue;
+          break;
         }
 
         const result: MatchResult = {
@@ -161,6 +171,11 @@ export class PatternMatcher {
         };
 
         results.push(result);
+
+        // JavaScript can return the same zero-length match repeatedly.
+        if (match[0].length === 0) {
+          compiledMatcher.regex.lastIndex = match.index + 1;
+        }
       }
     }
 
@@ -364,6 +379,15 @@ export class PatternMatcher {
 
   getFileLinkProvider(): FileLinkProvider {
     return this.fileLinkProvider;
+  }
+
+  /**
+   * Forget compiled patterns and resolved file links so the next analysis
+   * uses freshly loaded configuration.
+   */
+  invalidateConfigurationCache(): void {
+    this.compiledMatcherChecksum = "";
+    this.fileLinkProvider.clearCache();
   }
 
   isReady(): boolean {

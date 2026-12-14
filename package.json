@@ -8,7 +8,7 @@
     "type": "git",
     "url": "https://github.com/McCzarny/flexible-log-analyzer"
   },
-  "version": "0.3.12",
+  "version": "0.4.0",
   "engines": {
     "vscode": "^1.105.1"
   },
@@ -119,6 +119,219 @@
       "type": "object",
       "title": "Flexible Log Analyzer Configuration",
       "properties": {
+        "flexible-log-analyzer.configurations": {
+          "type": "array",
+          "scope": "window",
+          "default": [],
+          "description": "Log analysis configurations. Matching VS Code settings configurations take precedence over YAML .logconfig files.",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "matchers"
+            ],
+            "properties": {
+              "version": {
+                "type": "string",
+                "default": "1.0",
+                "description": "Configuration format version."
+              },
+              "name": {
+                "type": "string",
+                "description": "Name shown for this configuration."
+              },
+              "description": {
+                "type": "string"
+              },
+              "filePatterns": {
+                "type": "array",
+                "description": "File-name glob patterns this configuration applies to.",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "detector": {
+                "type": "object",
+                "required": [
+                  "type",
+                  "pattern"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "first-line",
+                      "content",
+                      "filename"
+                    ]
+                  },
+                  "pattern": {
+                    "type": "string"
+                  },
+                  "changeLanguageMode": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                }
+              },
+              "settings": {
+                "type": "object",
+                "properties": {
+                  "maxFileSize": {
+                    "type": "string"
+                  },
+                  "encoding": {
+                    "type": "string"
+                  }
+                }
+              },
+              "matchers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "name",
+                    "type",
+                    "severity",
+                    "pattern"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "type": "string"
+                    },
+                    "severity": {
+                      "type": "string",
+                      "enum": [
+                        "low",
+                        "medium",
+                        "high",
+                        "critical"
+                      ]
+                    },
+                    "pattern": {
+                      "type": "string"
+                    },
+                    "ignorePattern": {
+                      "type": "string"
+                    },
+                    "minimap": {
+                      "type": "boolean",
+                      "default": false
+                    },
+                    "includeInCount": {
+                      "type": "boolean",
+                      "default": false
+                    },
+                    "enabled": {
+                      "type": "boolean",
+                      "default": true
+                    },
+                    "description": {
+                      "type": "string"
+                    },
+                    "ignoreCase": {
+                      "type": "boolean",
+                      "default": false
+                    },
+                    "multiline": {
+                      "type": "boolean",
+                      "default": false
+                    },
+                    "icon": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "groups": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "name",
+                    "matchers"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": "string"
+                    },
+                    "matchers": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "icon": {
+                      "type": "string"
+                    },
+                    "priority": {
+                      "type": "number",
+                      "default": 1,
+                      "minimum": 1
+                    }
+                  }
+                }
+              },
+              "fileLinks": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "pattern",
+                    "fileUri"
+                  ],
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    },
+                    "fileUri": {
+                      "type": "string"
+                    },
+                    "lineNumber": {
+                      "type": "string"
+                    },
+                    "allowSearch": {
+                      "type": "boolean",
+                      "default": true
+                    },
+                    "paths": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              },
+              "performance": {
+                "type": "object",
+                "properties": {
+                  "maxLinesPerAnalysis": {
+                    "type": "number",
+                    "minimum": 1
+                  },
+                  "analysisTimeout": {
+                    "type": "number",
+                    "minimum": 1
+                  },
+                  "cacheResults": {
+                    "type": "boolean"
+                  },
+                  "debounceInterval": {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        },
         "flexible-log-analyzer.enableAutoAnalysis": {
           "type": "boolean",
           "default": true,
@@ -162,11 +375,6 @@
           "minimum": 0,
           "description": "Maximum number of resolved file link paths to keep in cache. Set to 0 to disable caching."
         },
-        "flexible-log-analyzer.scripsDirectory": {
-          "type": "string",
-          "default": ".analysers",
-          "description": "Legacy: Specifies the folder path containing the scripts for log analysis (deprecated - use .logconfig files instead)"
-        },
         "flexible-log-analyzer.enablePerformanceLogging": {
           "type": "boolean",
           "default": false,
@@ -196,8 +404,8 @@
     "@types/vscode": "^1.105.1",
     "@typescript-eslint/eslint-plugin": "^8.58.0",
     "@typescript-eslint/parser": "^8.55.0",
-    "@vscode/test-cli": "^0.0.12",
-    "@vscode/test-electron": "^2.5.2",
+    "@vscode/test-cli": "0.0.16",
+    "@vscode/test-electron": "2.5.2",
     "cpx2": "^9.1.1",
     "eslint": "^10.2.0",
     "eslint-config-prettier": "^10.1.8",

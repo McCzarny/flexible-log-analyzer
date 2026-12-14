@@ -2,7 +2,17 @@
 // Import the module and reference it with the alias vscode in your code below
 import * as vscode from "vscode";
 import * as path from "path";
+import {
+  getChangeAnalysisDelay,
+  shouldAnalyzeOnChange,
+  shouldAutoAnalyze,
+} from "./analysis/autoAnalysis";
 import { ConfigManager } from "./config/configManager";
+import {
+  ConfigurationFileEntry,
+  createConfigurationTemplate,
+  listConfigurationFiles,
+} from "./config/configFiles";
 import { PatternMatcher } from "./analysis/patternMatcher";
 import { EnhancedTreeView } from "./ui/enhancedTreeView";
 import { MinimapDecorationService } from "./ui/minimapDecorations";
@@ -37,6 +47,9 @@ export async function activate(context: vscode.ExtensionContext) {
   try {
     // Initialize the new configuration-driven system
     await initializeConfigurationSystem(context);
+
+    // React to configuration file create/change/delete events
+    setupConfigurationChangeHandling(context);
 
     // Register commands
     registerCommands(context);
@@ -81,18 +94,7 @@ async function initializeConfigurationSystem(
 }
 
 function registerCommands(context: vscode.ExtensionContext): void {
-  // Legacy hello world command
-  const helloWorldCommand = vscode.commands.registerCommand(
-    "flexible-log-analyzer.helloWorld",
-    () => {
-      vscode.window.showInformationMessage(
-        "Hello World from Flexible Log Analyzer!",
-      );
-    },
-  );
-  context.subscriptions.push(helloWorldCommand);
-
-  // New configuration-driven analysis commands
+  // Configuration-driven analysis commands
   const analyzeCurrentFileCommand = vscode.commands.registerCommand(
     "flexible-log-analyzer.analyzeCurrentFile",
     async () => {
@@ -126,29 +128,45 @@ function registerCommands(context: vscode.ExtensionContext): void {
     },
   );
   context.subscriptions.push(toggleMinimapCommand);
+}
 
-  // Legacy command mapping for backward compatibility
-  const legacyRunScriptsCommand = vscode.commands.registerCommand(
-    "flexible-log-analyzer.runscripts.current",
-    async () => {
-      vscode.window
-        .showWarningMessage(
-          "Script-based analysis is deprecated. Using new configuration-based analysis.",
-          "Learn More",
-        )
-        .then((selection) => {
-          if (selection === "Learn More") {
-            vscode.env.openExternal(
-              vscode.Uri.parse(
-                "https://github.com/McCzarny/flexible-log-analyzer#migration",
-              ),
-            );
-          }
-        });
-      await analyzeCurrentFile();
+function setupConfigurationChangeHandling(
+  context: vscode.ExtensionContext,
+): void {
+  const configurationChangeListener = configManager.onDidChangeConfig(
+    async (event) => {
+      outputChannel.appendLine(`Configuration ${event.kind}: ${event.path}`);
+      if (event.error) {
+        outputChannel.appendLine(
+          `Configuration reload failed for ${event.path}: ${event.error}`,
+        );
+      }
+
+      // Drop results and decorations that depend on the changed configuration.
+      if (event.kind === "settings") {
+        enhancedTreeView.clearResults();
+        minimapService.clearAllDecorations();
+      } else {
+        const invalidatedFiles = enhancedTreeView.invalidateCacheForConfigPath(
+          event.path,
+        );
+        for (const filePath of invalidatedFiles) {
+          minimapService.clearDecorationsForFile(filePath);
+        }
+      }
+      patternMatcher.invalidateConfigurationCache();
+
+      // Re-analyse the active file so the matcher, tree view and minimap use
+      // the freshly loaded configuration.
+      const activeEditor = vscode.window.activeTextEditor;
+      if (activeEditor && shouldAutoAnalyze(activeEditor.document)) {
+        await analyzeDocument(activeEditor.document);
+      }
+      minimapService.refreshActiveEditor();
     },
   );
-  context.subscriptions.push(legacyRunScriptsCommand);
+
+  context.subscriptions.push(configurationChangeListener);
 }
 
 function setupTreeView(context: vscode.ExtensionContext): void {
@@ -283,83 +301,27 @@ function setupFileWatchers(context: vscode.ExtensionContext): void {
 
   // Auto-analyze when switching between tabs/editors
   const onDidChangeVisibleTextEditors =
-    vscode.window.onDidChangeVisibleTextEditors(async (editors) => {
+    vscode.window.onDidChangeVisibleTextEditors(async () => {
       const timestamp = new Date().toISOString();
       outputChannel.appendLine(
-        `[DEBUG ${timestamp}] onDidChangeVisibleTextEditors fired with ${editors.length} editors`,
+        `[DEBUG ${timestamp}] onDidChangeVisibleTextEditors fired`,
       );
 
       // Refresh minimap decorations for the active editor
       minimapService.refreshActiveEditor();
 
-      // Analyze all newly visible editors that should be auto-analyzed
-      // Only process file editors to avoid issues with output panels, settings, etc.
-      for (const editor of editors) {
-        if (
-          editor?.document?.uri.scheme === "file" &&
-          shouldAutoAnalyze(editor.document)
-        ) {
-          const fileName =
-            editor.document.fileName.split("/").pop() ||
-            editor.document.fileName;
-          outputChannel.appendLine(
-            `[DEBUG ${timestamp}] Triggering analysis from tab switch for: ${fileName}`,
-          );
-          await analyzeDocument(editor.document);
-        }
+      const activeEditor = vscode.window.activeTextEditor;
+      if (activeEditor && shouldAutoAnalyze(activeEditor.document)) {
+        const fileName =
+          activeEditor.document.fileName.split("/").pop() ||
+          activeEditor.document.fileName;
+        outputChannel.appendLine(
+          `[DEBUG ${timestamp}] Triggering analysis for active editor: ${fileName}`,
+        );
+        await analyzeDocument(activeEditor.document);
       }
     });
   context.subscriptions.push(onDidChangeVisibleTextEditors);
-
-  // Watch for configuration file changes and reload configurations
-  const configWatcher = vscode.workspace.createFileSystemWatcher(
-    "**/.logconfig{,/**}",
-  );
-
-  configWatcher.onDidCreate(async (uri) => {
-    outputChannel.appendLine(`Configuration file created: ${uri.fsPath}`);
-    await configManager.initialize();
-  });
-
-  configWatcher.onDidChange(async (uri) => {
-    outputChannel.appendLine(`Configuration file changed: ${uri.fsPath}`);
-
-    // Invalidate cache entries that use this configuration
-    const invalidatedFiles = enhancedTreeView.invalidateCacheForConfigPath(
-      uri.fsPath,
-    );
-    if (invalidatedFiles.length > 0) {
-      outputChannel.appendLine(
-        `Invalidated cache for ${
-          invalidatedFiles.length
-        } files due to config change: ${invalidatedFiles
-          .map((f) => path.basename(f))
-          .join(", ")}`,
-      );
-    }
-
-    await configManager.initialize();
-
-    // Re-analyze active file if auto-analysis is enabled
-    if (
-      vscode.window.activeTextEditor &&
-      shouldAutoAnalyze(vscode.window.activeTextEditor.document)
-    ) {
-      outputChannel.appendLine(
-        `Re-analyzing active file due to configuration change: ${path.basename(
-          vscode.window.activeTextEditor.document.fileName,
-        )}`,
-      );
-      await analyzeDocument(vscode.window.activeTextEditor.document);
-    }
-  });
-
-  configWatcher.onDidDelete(async (uri) => {
-    outputChannel.appendLine(`Configuration file deleted: ${uri.fsPath}`);
-    await configManager.initialize();
-  });
-
-  context.subscriptions.push(configWatcher);
 
   // Auto-analyze currently active file on activation
   if (vscode.window.activeTextEditor) {
@@ -378,44 +340,6 @@ function setupFileWatchers(context: vscode.ExtensionContext): void {
   }
 }
 
-function shouldAutoAnalyze(document: vscode.TextDocument): boolean {
-  // Check if auto-analysis is enabled
-  const config = vscode.workspace.getConfiguration("flexible-log-analyzer");
-  const autoAnalysis = config.get<boolean>("autoAnalysis", true);
-
-  if (!autoAnalysis || document.isUntitled || document.uri.scheme !== "file") {
-    return false;
-  }
-
-  // Check file patterns and size
-  const fileName = document.fileName.toLowerCase();
-  outputChannel.appendLine(
-    `Checking auto-analysis for file: ${fileName} (${document.uri.scheme})`,
-  );
-  const logExtensions = [".log", ".out", ".txt"];
-  const hasLogExtension = logExtensions.some((ext) => fileName.endsWith(ext));
-  const hasNoExtension = fileName.indexOf(".") === -1;
-  const result = hasLogExtension || hasNoExtension;
-  outputChannel.appendLine(
-    `Auto-analysis result for ${fileName}: ${result} (${hasLogExtension} ${hasNoExtension})`,
-  );
-  return result;
-}
-
-function shouldAnalyzeOnChange(): boolean {
-  const config = vscode.workspace.getConfiguration("flexible-log-analyzer");
-  const result = config.get<boolean>("enableAutoAnalysisOnChange", true);
-  outputChannel.appendLine(
-    `Auto-analysis on change is ${result ? "enabled" : "disabled"}`,
-  );
-  return result;
-}
-
-function getChangeAnalysisDelay(): number {
-  const config = vscode.workspace.getConfiguration("flexible-log-analyzer");
-  return config.get<number>("changeAnalysisDelay", 1000);
-}
-
 async function analyzeCurrentFile(): Promise<void> {
   const activeEditor = vscode.window.activeTextEditor;
   if (!activeEditor) {
@@ -423,7 +347,6 @@ async function analyzeCurrentFile(): Promise<void> {
     return;
   }
 
-  // TODO get visible text editor, not just any active editor
   if (activeEditor.document.uri.scheme !== "file") {
     vscode.window.showWarningMessage("Active document is not a file on disk");
     return;
@@ -579,87 +502,136 @@ async function analyzeDocument(document: vscode.TextDocument): Promise<void> {
   }
 }
 
-async function openConfigurationFile(): Promise<void> {
+export type OpenConfigurationResult =
+  "opened" | "created" | "cancelled" | "noWorkspace" | "error";
+
+export type CreateConfigurationResult =
+  "created" | "existing" | "cancelled" | "noWorkspace" | "error";
+
+interface ConfigurationQuickPickItem extends vscode.QuickPickItem {
+  configuration?: ConfigurationFileEntry;
+  action?: "create";
+}
+
+export async function openConfigurationFile(
+  options: { globalConfigurationPath?: string } = {},
+): Promise<OpenConfigurationResult> {
   try {
     const workspaceFolders = vscode.workspace.workspaceFolders;
-    if (!workspaceFolders) {
-      vscode.window.showWarningMessage("No workspace folder open");
-      return;
-    }
-
-    const configPath = vscode.Uri.joinPath(
-      workspaceFolders[0].uri,
-      ".logconfig",
+    const configurationFiles = await listConfigurationFiles(
+      workspaceFolders,
+      options.globalConfigurationPath,
     );
 
-    try {
-      // Try to open existing config
-      const document = await vscode.workspace.openTextDocument(configPath);
-      await vscode.window.showTextDocument(document);
-    } catch {
-      // Config doesn't exist, offer to create it
-      const createConfig = await vscode.window.showQuickPick(
-        [
-          "Create new configuration",
-          "Open global configuration (~/.logconfig)",
-          "Cancel",
-        ],
-        {
-          placeHolder:
-            "Configuration file not found. What would you like to do?",
-        },
+    if (!workspaceFolders?.length && configurationFiles.length === 0) {
+      vscode.window.showWarningMessage(
+        "No workspace folder is open and no global configuration (~/.logconfig) was found.",
       );
-
-      if (createConfig === "Create new configuration") {
-        await createConfigurationFile();
-      } else if (createConfig === "Open global configuration (~/.logconfig)") {
-        const homeConfig = vscode.Uri.file(
-          require("os").homedir() + "/.logconfig",
-        );
-        try {
-          const document = await vscode.workspace.openTextDocument(homeConfig);
-          await vscode.window.showTextDocument(document);
-        } catch {
-          vscode.window.showWarningMessage(
-            "Global configuration file not found",
-          );
-        }
-      }
+      return "noWorkspace";
     }
+
+    const items: ConfigurationQuickPickItem[] = configurationFiles.map(
+      (configuration) => ({
+        label: configuration.label,
+        description: configuration.description,
+        configuration,
+      }),
+    );
+
+    if (workspaceFolders?.length) {
+      items.push({
+        label: "$(add) Create new configuration",
+        description: "Create a .logconfig/example.yaml template",
+        action: "create",
+      });
+    }
+
+    const picked = await vscode.window.showQuickPick(items, {
+      placeHolder:
+        items.length === 1 && items[0].action === "create"
+          ? "No configuration files found. Create one?"
+          : "Select a log configuration to open",
+      matchOnDescription: true,
+    });
+
+    if (!picked) {
+      return "cancelled";
+    }
+
+    if (picked.action === "create") {
+      const createResult = await createConfigurationFile();
+      if (createResult === "existing") {
+        return "opened";
+      }
+      return createResult;
+    }
+
+    if (!picked.configuration) {
+      return "cancelled";
+    }
+
+    const document = await vscode.workspace.openTextDocument(
+      picked.configuration.uri,
+    );
+    await vscode.window.showTextDocument(document);
+    return "opened";
   } catch (error) {
     vscode.window.showErrorMessage(`Failed to open configuration: ${error}`);
+    return "error";
   }
 }
 
-async function createConfigurationFile(): Promise<void> {
+export async function createConfigurationFile(): Promise<CreateConfigurationResult> {
   try {
     const workspaceFolders = vscode.workspace.workspaceFolders;
-    if (!workspaceFolders) {
+    if (!workspaceFolders?.length) {
       vscode.window.showWarningMessage("No workspace folder open");
-      return;
+      return "noWorkspace";
     }
 
-    const configDirPath = vscode.Uri.joinPath(
-      workspaceFolders[0].uri,
-      ".logconfig",
+    let targetFolder = workspaceFolders[0];
+    if (workspaceFolders.length > 1) {
+      const picked = await vscode.window.showQuickPick(
+        workspaceFolders.map((folder) => ({
+          label: folder.name,
+          description: folder.uri.fsPath,
+          folder,
+        })),
+        {
+          placeHolder: "Select a workspace folder for the new configuration",
+        },
+      );
+
+      if (!picked) {
+        return "cancelled";
+      }
+      targetFolder = picked.folder;
+    }
+
+    const result = await createConfigurationTemplate(
+      targetFolder.uri,
+      getConfigurationTemplate(),
     );
-    await vscode.workspace.fs.createDirectory(configDirPath);
-    const configPath = vscode.Uri.joinPath(configDirPath, "example.yaml");
 
-    const templateContent = getConfigurationTemplate();
-
-    const encoder = new (require("util").TextEncoder)();
-    await vscode.workspace.fs.writeFile(
-      configPath,
-      encoder.encode(templateContent),
-    );
-
-    const document = await vscode.workspace.openTextDocument(configPath);
+    const document = await vscode.workspace.openTextDocument(result.uri);
     await vscode.window.showTextDocument(document);
 
-    vscode.window.showInformationMessage(`Created configuration template`);
+    if (result.created) {
+      vscode.window.showInformationMessage(
+        `Created configuration template: ${path.basename(result.uri.fsPath)}`,
+      );
+      return "created";
+    }
+
+    vscode.window.showInformationMessage(
+      `Configuration template already exists: ${path.basename(
+        result.uri.fsPath,
+      )}`,
+    );
+    return "existing";
   } catch (error) {
     vscode.window.showErrorMessage(`Failed to create configuration: ${error}`);
+    return "error";
   }
 }
 

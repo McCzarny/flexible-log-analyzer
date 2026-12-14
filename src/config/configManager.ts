@@ -1,7 +1,6 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import * as os from "os";
-import * as crypto from "crypto";
 import * as yaml from "js-yaml";
 import { LogConfig } from "../types/configTypes";
 import { ConfigLoadResult } from "../types/analysisTypes";
@@ -9,12 +8,37 @@ import { ConfigValidator } from "./configValidator";
 import { PerformanceLogger } from "../utils/performanceLogger";
 import { ChecksumUtils } from "../utils/checksumUtils";
 
+export type ConfigurationChangeKind =
+  "create" | "change" | "delete" | "settings";
+
+const SETTINGS_CONFIGURATIONS_PATH = "flexible-log-analyzer.configurations";
+
+export interface ConfigurationChangeEvent {
+  /** File that was created, changed or deleted. */
+  path: string;
+  kind: ConfigurationChangeKind;
+  /** Newly loaded configuration, when the reload succeeded. */
+  config?: LogConfig;
+  /** Reload error, when the configuration could not be loaded. */
+  error?: string;
+}
+
 export class ConfigManager {
   private configs: Map<string, LogConfig> = new Map();
+  private settingsConfigs: LogConfig[] = [];
   private fileWatchers: vscode.FileSystemWatcher[] = [];
+  private settingsChangeListener?: vscode.Disposable;
   private validator: ConfigValidator;
   private outputChannel: vscode.OutputChannel;
   private performanceLogger: PerformanceLogger;
+  private configurationChangeEmitter: vscode.EventEmitter<ConfigurationChangeEvent> =
+    new vscode.EventEmitter<ConfigurationChangeEvent>();
+
+  /**
+   * Fired after a YAML configuration or the settings configuration list changes.
+   */
+  readonly onDidChangeConfig: vscode.Event<ConfigurationChangeEvent> =
+    this.configurationChangeEmitter.event;
 
   constructor(outputChannel: vscode.OutputChannel) {
     this.validator = new ConfigValidator();
@@ -25,6 +49,7 @@ export class ConfigManager {
   async initialize(): Promise<void> {
     await this.loadAllConfigurations();
     this.setupFileWatchers();
+    this.setupSettingsChangeListener();
   }
 
   async loadAllConfigurations(): Promise<void> {
@@ -37,6 +62,8 @@ export class ConfigManager {
     this.configs.clear();
 
     try {
+      this.loadSettingsConfigurations();
+
       // Load global configuration from ~/.logconfig
       await this.loadGlobalConfiguration();
 
@@ -73,6 +100,17 @@ export class ConfigManager {
   async getConfigForFile(filePath: string): Promise<LogConfig | undefined> {
     const fileName = path.basename(filePath);
     const fileExtension = path.extname(filePath);
+
+    const settingsConfig = await this.findSettingsConfig(filePath);
+    if (settingsConfig) {
+      this.outputChannel.appendLine(
+        `Using VS Code settings config '${settingsConfig.name}' for ${fileName}`,
+      );
+      if (settingsConfig.detector) {
+        await this.handleLanguageModeChange(filePath, settingsConfig);
+      }
+      return settingsConfig;
+    }
 
     // First, try to find workspace-specific configuration
     const workspaceConfig = await this.findWorkspaceConfig(filePath);
@@ -126,6 +164,104 @@ export class ConfigManager {
     this.outputChannel.appendLine(`No configuration found for ${fileName}`);
 
     // No configuration found
+    return undefined;
+  }
+
+  private loadSettingsConfigurations(): void {
+    const rawConfigurations = vscode.workspace
+      .getConfiguration("flexible-log-analyzer")
+      .get<unknown>("configurations", []);
+    const loadedConfigurations: LogConfig[] = [];
+
+    if (!Array.isArray(rawConfigurations)) {
+      this.outputChannel.appendLine(
+        "Invalid flexible-log-analyzer.configurations setting: expected an array",
+      );
+      this.settingsConfigs = [];
+      return;
+    }
+
+    rawConfigurations.forEach((value: unknown, index: number) => {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        this.outputChannel.appendLine(
+          `Invalid VS Code configuration at configurations[${index}]: expected an object`,
+        );
+        return;
+      }
+
+      const input = value as Record<string, unknown>;
+      const normalized: Record<string, unknown> = {
+        ...input,
+        version:
+          typeof input.version === "string" && input.version.length > 0
+            ? input.version
+            : "1.0",
+      };
+      const validation = this.validator.validate(normalized);
+
+      if (!validation.isValid) {
+        this.outputChannel.appendLine(
+          `Invalid VS Code configuration at configurations[${index}]: ${validation.errors
+            .map((error) => error.message)
+            .join(", ")}`,
+        );
+        return;
+      }
+
+      const name = normalized.name;
+      if (typeof name !== "string") {
+        return;
+      }
+
+      const filePath = `settings:${name}`;
+      const config = {
+        ...normalized,
+        filePath,
+        checksum: ChecksumUtils.calculateDocumentChecksum(
+          JSON.stringify(normalized) ?? "",
+        ),
+      } as LogConfig;
+
+      loadedConfigurations.push(config);
+    });
+
+    this.settingsConfigs = loadedConfigurations;
+    this.outputChannel.appendLine(
+      `Loaded ${loadedConfigurations.length} configuration(s) from VS Code settings`,
+    );
+  }
+
+  private async findSettingsConfig(
+    filePath: string,
+  ): Promise<LogConfig | undefined> {
+    const fileName = path.basename(filePath);
+    const fileExtension = path.extname(filePath);
+    let firstLine: string | undefined;
+
+    for (const config of this.settingsConfigs) {
+      if (this.configMatches(config, fileName, fileExtension)) {
+        return config;
+      }
+
+      if (config.detector) {
+        try {
+          if (firstLine === undefined) {
+            const content = await vscode.workspace.fs.readFile(
+              vscode.Uri.file(filePath),
+            );
+            firstLine = content.toString().split("\n")[0];
+          }
+          if (this.matchesDetector(firstLine, config.detector)) {
+            return config;
+          }
+        } catch (error) {
+          this.outputChannel.appendLine(
+            `Error checking settings detector for ${fileName}: ${error}`,
+          );
+        }
+      }
+    }
+
     return undefined;
   }
 
@@ -204,7 +340,6 @@ export class ConfigManager {
     try {
       const fileUri = vscode.Uri.file(filePath);
       const content = await vscode.workspace.fs.readFile(fileUri);
-      // TODO: Use more optimized way to read the first line
       const firstLine = content.toString().split("\n")[0];
 
       // Try to match against detector patterns from loaded configs
@@ -281,32 +416,6 @@ export class ConfigManager {
         path: configPath,
       };
     }
-  }
-
-  private getConfigurationPaths(): string[] {
-    const paths: string[] = [];
-
-    // Get configured paths from VS Code settings
-    const config = vscode.workspace.getConfiguration("flexible-log-analyzer");
-    const configPaths = config.get<string[]>("configPaths", [
-      ".logconfig",
-      "~/.logconfig",
-    ]);
-
-    for (const configPath of configPaths) {
-      if (configPath.startsWith("~/")) {
-        paths.push(path.join(os.homedir(), configPath.substring(2)));
-      } else if (path.isAbsolute(configPath)) {
-        paths.push(configPath);
-      } else if (vscode.workspace.workspaceFolders) {
-        // Relative to workspace
-        for (const folder of vscode.workspace.workspaceFolders) {
-          paths.push(path.join(folder.uri.fsPath, configPath));
-        }
-      }
-    }
-
-    return paths;
   }
 
   private async loadGlobalConfiguration(): Promise<void> {
@@ -406,24 +515,21 @@ export class ConfigManager {
     this.fileWatchers.forEach((watcher) => watcher.dispose());
     this.fileWatchers = [];
 
-    // Watch for global configuration file ~/.logconfig
+    // Watch for the global configuration file ~/.logconfig
     const globalConfigPath = path.join(os.homedir(), ".logconfig");
     const globalWatcher =
       vscode.workspace.createFileSystemWatcher(globalConfigPath);
 
-    globalWatcher.onDidChange(() => {
-      this.outputChannel.appendLine(`Global configuration changed`);
-      this.loadGlobalConfiguration();
+    globalWatcher.onDidCreate((uri) => {
+      void this.handleConfigurationFileEvent(uri.fsPath, "create");
     });
 
-    globalWatcher.onDidCreate(() => {
-      this.outputChannel.appendLine(`Global configuration created`);
-      this.loadGlobalConfiguration();
+    globalWatcher.onDidChange((uri) => {
+      void this.handleConfigurationFileEvent(uri.fsPath, "change");
     });
 
-    globalWatcher.onDidDelete(() => {
-      this.outputChannel.appendLine(`Global configuration deleted`);
-      this.configs.delete("global");
+    globalWatcher.onDidDelete((uri) => {
+      void this.handleConfigurationFileEvent(uri.fsPath, "delete");
     });
 
     this.fileWatchers.push(globalWatcher);
@@ -433,68 +539,90 @@ export class ConfigManager {
       "**/.logconfig/*.{yaml,yml}",
     );
 
-    workspaceConfigWatcher.onDidChange((uri) => {
-      this.outputChannel.appendLine(
-        `Workspace configuration changed: ${uri.fsPath}`,
-      );
-      this.reloadWorkspaceConfig(uri.fsPath);
+    workspaceConfigWatcher.onDidCreate((uri) => {
+      void this.handleConfigurationFileEvent(uri.fsPath, "create");
     });
 
-    workspaceConfigWatcher.onDidCreate((uri) => {
-      this.outputChannel.appendLine(
-        `Workspace configuration created: ${uri.fsPath}`,
-      );
-      this.reloadWorkspaceConfig(uri.fsPath);
+    workspaceConfigWatcher.onDidChange((uri) => {
+      void this.handleConfigurationFileEvent(uri.fsPath, "change");
     });
 
     workspaceConfigWatcher.onDidDelete((uri) => {
-      this.outputChannel.appendLine(
-        `Workspace configuration deleted: ${uri.fsPath}`,
-      );
-      const configName = path.basename(uri.fsPath, path.extname(uri.fsPath));
-      this.configs.delete(configName);
+      void this.handleConfigurationFileEvent(uri.fsPath, "delete");
     });
 
     this.fileWatchers.push(workspaceConfigWatcher);
   }
 
-  private async reloadConfig(configPath: string): Promise<void> {
+  private setupSettingsChangeListener(): void {
+    this.settingsChangeListener?.dispose();
+    this.settingsChangeListener = vscode.workspace.onDidChangeConfiguration(
+      (event) => {
+        if (!event.affectsConfiguration(SETTINGS_CONFIGURATIONS_PATH)) {
+          return;
+        }
+
+        this.loadSettingsConfigurations();
+        this.configurationChangeEmitter.fire({
+          path: SETTINGS_CONFIGURATIONS_PATH,
+          kind: "settings",
+        });
+      },
+    );
+  }
+
+  /**
+   * Reload a single configuration file and emit the change event. File system
+   * watchers and tests both go through this method.
+   */
+  async handleConfigurationFileEvent(
+    configPath: string,
+    kind: ConfigurationChangeKind,
+  ): Promise<void> {
+    const configKey = this.getConfigurationKey(configPath);
+
+    if (kind === "delete") {
+      this.configs.delete(configKey);
+      this.outputChannel.appendLine(`Configuration deleted: ${configPath}`);
+      this.configurationChangeEmitter.fire({ path: configPath, kind });
+      return;
+    }
+
     const result = await this.loadConfigFromPath(configPath);
+
     if (result.success && result.config) {
-      this.configs.set(configPath, result.config);
-      // Notify other components about config change
-      this.notifyConfigChange(configPath, result.config);
-    }
-  }
-
-  private async reloadWorkspaceConfig(configPath: string): Promise<void> {
-    const configName = path.basename(configPath, path.extname(configPath));
-
-    try {
-      const result = await this.loadConfigFromPath(configPath);
-
-      if (result.success && result.config) {
-        this.configs.set(configName, result.config);
-        this.outputChannel.appendLine(
-          `✅ Reloaded workspace config: ${configName} checksum: ${result.config.checksum}`,
-        );
-        this.notifyConfigChange(configName, result.config);
-      } else if (result.errors) {
-        this.outputChannel.appendLine(
-          `❌ Failed to reload ${configName}: ${result.errors.join(", ")}`,
-        );
-      }
-    } catch (error) {
+      this.configs.set(configKey, result.config);
       this.outputChannel.appendLine(
-        `❌ Error reloading ${configName}: ${error}`,
+        `Configuration ${kind === "create" ? "created" : "changed"}: ${configPath} checksum: ${result.config.checksum}`,
       );
+      this.configurationChangeEmitter.fire({
+        path: configPath,
+        kind,
+        config: result.config,
+      });
+      return;
     }
+
+    // Never keep using a configuration that just became invalid.
+    this.configs.delete(configKey);
+    const error = (result.errors ?? ["Unknown configuration error"]).join(", ");
+    this.outputChannel.appendLine(
+      `Failed to reload configuration ${configPath}: ${error}`,
+    );
+    this.configurationChangeEmitter.fire({
+      path: configPath,
+      kind,
+      error,
+    });
   }
 
-  private notifyConfigChange(_configPath: string, _config: LogConfig): void {
-    // Emit event for other components to react to config changes
-    // This could trigger re-analysis of open files
-    // TODO: Implement event emission system
+  private getConfigurationKey(configPath: string): string {
+    const globalConfigPath = path.join(os.homedir(), ".logconfig");
+    if (path.resolve(configPath) === path.resolve(globalConfigPath)) {
+      return "global";
+    }
+
+    return path.basename(configPath, path.extname(configPath));
   }
 
   private async handleLanguageModeChange(
@@ -563,6 +691,8 @@ export class ConfigManager {
 
   dispose(): void {
     this.fileWatchers.forEach((watcher) => watcher.dispose());
+    this.settingsChangeListener?.dispose();
+    this.configurationChangeEmitter.dispose();
     // Note: outputChannel is shared and disposed by the extension
   }
 }

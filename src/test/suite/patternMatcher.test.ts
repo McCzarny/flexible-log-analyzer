@@ -272,7 +272,11 @@ suite("PatternMatcher Unit Tests", () => {
         totalMatches += matches.length;
       });
 
-      assert.strictEqual(totalMatches, 4, "Should match all case variations");
+      assert.strictEqual(
+        totalMatches,
+        8,
+        "Should match every occurrence in all case variations",
+      );
     });
 
     test("Should match multiple patterns in same line", () => {
@@ -318,6 +322,44 @@ suite("PatternMatcher Unit Tests", () => {
         matches[1].matcher.name,
         "Failed Matcher",
         "Second match should be FAILED",
+      );
+    });
+
+    test("Should match repeated occurrences in the same line", () => {
+      const config: LogConfig = {
+        version: "1.0",
+        name: "Test Config",
+        matchers: [
+          {
+            name: "Error Matcher",
+            type: "error",
+            severity: "high",
+            pattern: "ERROR",
+            ignoreCase: true,
+            minimap: true,
+          },
+        ],
+        checksum: randomUUID(),
+        filePath: "in-memory-config.yaml",
+      };
+
+      patternMatcher.compile(config);
+
+      const matches = patternMatcher.matchLine(
+        "ERROR: first failure; error: second failure",
+        1,
+      );
+
+      assert.strictEqual(matches.length, 2, "Should find both occurrences");
+      assert.strictEqual(
+        matches[0].column,
+        0,
+        "First match should start at zero",
+      );
+      assert.strictEqual(
+        matches[1].column,
+        22,
+        "Second match should start at column 22",
       );
     });
 

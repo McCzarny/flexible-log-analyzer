@@ -2,7 +2,15 @@
     "workbench.colorCustomizations": {
         "activityBar.background": "#1B322C",
         "titleBar.activeBackground": "#26463D",
-        "titleBar.activeForeground": "#F8FBFB"
+        "titleBar.activeForeground": "#F8FBFB",
+        "titleBar.inactiveBackground": "#1B322C",
+        "titleBar.inactiveForeground": "#F8FBFB",
+        "statusBar.background": "#1B322C",
+        "statusBar.foreground": "#F8FBFB",
+        "statusBar.debuggingBackground": "#1B322C",
+        "statusBar.debuggingForeground": "#F8FBFB",
+        "statusBar.noFolderBackground": "#1B322C",
+        "statusBar.noFolderForeground": "#F8FBFB"
     },
     "flexible-log-analyzer.showMinimapDecorations": true,
     "flexible-log-analyzer.enablePerformanceLogging": true
