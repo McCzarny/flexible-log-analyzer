@@ -110,7 +110,7 @@ suite("Configuration File Commands", () => {
     const globalEntry = entries.find((entry) => entry.source === "global");
     assert.strictEqual(
       globalEntry?.uri.fsPath,
-      globalPath,
+      vscode.Uri.file(globalPath).fsPath,
       "The global entry should point at ~/.logconfig",
     );
   });
